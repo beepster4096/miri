@@ -3,6 +3,7 @@ use std::path::{self, Path, PathBuf};
 use std::{io, iter, str};
 
 use rustc_abi::{Align, Size};
+use rustc_data_structures::fx::FxHashMap;
 use rustc_middle::ty::Ty;
 use rustc_span::Symbol;
 use rustc_target::callconv::FnAbi;
@@ -19,6 +20,52 @@ pub fn is_dyn_sym(name: &str) -> bool {
         name,
         "SetThreadDescription" | "GetThreadDescription" | "WaitOnAddress" | "WakeByAddressSingle"
     )
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Module {
+    Kernel32,
+    SynchApi120,
+}
+
+impl Module {
+    pub fn from_name(module: &str) -> Option<Self> {
+        match module {
+            "kernel32" => Some(Self::Kernel32),
+            "api-ms-win-core-synch-l1-2-0" => Some(Self::SynchApi120),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Kernel32 => "kernel32",
+            Self::SynchApi120 => "api-ms-win-core-synch-l1-2-0",
+        }
+    }
+
+    pub fn contains_dyn_sym(self, proc_name: &str) -> bool {
+        matches!(
+            (self, proc_name),
+            (Self::Kernel32, "SetThreadDescription" | "GetThreadDescription")
+                | (Self::SynchApi120, "WaitOnAddress" | "WakeByAddressSingle")
+        )
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct ModuleTable {
+    handles: FxHashMap<Module, StrictPointer>,
+}
+
+impl VisitProvenance for ModuleTable {
+    fn visit_provenance(&self, visit: &mut VisitWith<'_>) {
+        let ModuleTable { handles } = self;
+
+        for handle in handles.values() {
+            handle.visit_provenance(visit);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -822,21 +869,88 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             }
 
             // Dynamic symbol loading
+            "GetModuleHandleA" => {
+                let [module_name_ptr] = this.check_shim_sig(
+                    shim_sig!(extern "system" fn(*_) -> winapi::HMODULE),
+                    (link_name, abi, args),
+                )?;
+
+                let module_name_ptr = this.read_pointer(module_name_ptr)?;
+
+                if this.ptr_is_null(module_name_ptr)? {
+                    throw_unsup_format!(
+                        "GetModuleHandleA: module handle of process exe not supported"
+                    );
+                }
+
+                let module_name = this.read_c_str(module_name_ptr)?;
+                let Ok(module_name) = str::from_utf8(module_name) else {
+                    throw_unsup_format!("GetModuleHandleA: non UTF-8 module name not supported")
+                };
+                let stripped_module_name = module_name.strip_suffix(".dll").unwrap_or(module_name);
+
+                let Some(module) = Module::from_name(stripped_module_name) else {
+                    throw_unsup_format!("GetModuleHandleA: unsupported module {module_name}");
+                };
+
+                let handle = match this.machine.module_handles.handles.get(&module) {
+                    Some(&handle) => handle,
+                    None => {
+                        let handle = this.allocate_ptr(
+                            Size::ZERO,
+                            Align::ONE,
+                            MiriMemoryKind::Machine.into(), //FIXME
+                            AllocInit::Uninit,
+                        )?;
+
+                        this.machine.module_handles.handles.insert(module, handle);
+
+                        handle
+                    }
+                };
+
+                this.write_pointer(handle, dest)?;
+            }
             "GetProcAddress" => {
                 // FIXME: This does not have a direct test (#3179).
-                let [module, proc_name] = this.check_shim_sig(
+                let [module_handle, proc_name] = this.check_shim_sig(
                     shim_sig!(extern "system" fn(winapi::HMODULE, *_) -> winapi::FARPROC),
                     (link_name, abi, args),
                 )?;
-                this.read_target_isize(module)?; // FIXME validate the module!
+                let module_handle = this.read_pointer(module_handle)?;
                 let name = this.read_c_str(this.read_pointer(proc_name)?)?;
-                if let Ok(name) = str::from_utf8(name)
-                    && is_dyn_sym(name)
-                {
+
+                let (alloc, offset, _) = this.ptr_get_alloc_id(module_handle, 0)?;
+
+                let module = if offset == Size::ZERO {
+                    this.machine.module_handles.handles.iter().find_map(|(module, ptr)| {
+                        let handle_alloc = ptr
+                            .provenance
+                            .get_alloc_id()
+                            .expect("stored module handle shouldn't have wildcard provenance");
+
+                        (alloc == handle_alloc).then_some(*module)
+                    })
+                } else {
+                    None
+                };
+
+                let Some(module) = module else {
+                    throw_ub_format!("GetProcAddress: invalid module handle")
+                };
+
+                let Ok(name) = str::from_utf8(name) else {
+                    throw_unsup_format!("GetProcAddress: non UTF-8 symbol not supported")
+                };
+
+                if module.contains_dyn_sym(name) {
                     let ptr = this.fn_ptr(FnVal::Other(DynSym::from_str(name)));
                     this.write_pointer(ptr, dest)?;
                 } else {
-                    this.write_null(dest)?;
+                    throw_unsup_format!(
+                        "GetProcAddress: unsupported symbol {name} in {module_name}",
+                        module_name = module.name()
+                    )
                 }
             }
 
@@ -1196,14 +1310,6 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                 )?;
                 // Just fake a HANDLE
                 // It's fine to not use the Handle type here because its a stub
-                this.write_int(1, dest)?;
-            }
-            "GetModuleHandleA" if this.frame_in_std() => {
-                let [_module_name] = this.check_shim_sig(
-                    shim_sig!(extern "system" fn(*_) -> winapi::HMODULE),
-                    (link_name, abi, args),
-                )?;
-                // We need to return something non-null here to make `compat_fn!` work.
                 this.write_int(1, dest)?;
             }
             "SetConsoleTextAttribute" if this.frame_in_std() => {

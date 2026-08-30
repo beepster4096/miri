@@ -534,6 +534,8 @@ pub struct MiriMachine<'tcx> {
     pub(crate) fds: shims::FdTable,
     /// The table of directory descriptors.
     pub(crate) dirs: shims::DirTable,
+    /// The table of Windows module handles.
+    pub(crate) module_handles: shims::ModuleTable,
 
     /// Managing file descriptors whose readiness needs to be updated.
     pub(crate) delayed_readiness_updates: Rc<DelayedReadinessUpdates>,
@@ -771,6 +773,7 @@ impl<'tcx> MiriMachine<'tcx> {
             fds: shims::FdTable::init(config.mute_stdout_stderr),
             delayed_readiness_updates: Rc::new(DelayedReadinessUpdates::default()),
             dirs: Default::default(),
+            module_handles: Default::default(),
             layouts,
             threads,
             thread_cpu_affinity,
@@ -1028,6 +1031,7 @@ impl VisitProvenance for MiriMachine<'_> {
             data_race,
             alloc_addresses,
             fds,
+            module_handles,
             blocking_io:_,
             delayed_readiness_updates: _,
             tcx: _,
@@ -1078,6 +1082,7 @@ impl VisitProvenance for MiriMachine<'_> {
         env_vars.visit_provenance(visit);
         dirs.visit_provenance(visit);
         fds.visit_provenance(visit);
+        module_handles.visit_provenance(visit);
         data_race.visit_provenance(visit);
         borrow_tracker.visit_provenance(visit);
         alloc_addresses.visit_provenance(visit);
